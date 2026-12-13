@@ -1,0 +1,54 @@
+name: NOAA water level JPEG
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/5 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: noaa-water-level
+  cancel-in-progress: false
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install playwright pillow && python -m playwright install --with-deps chromium
+      - name: Download NOAA chart
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from PIL import Image
+          from pathlib import Path
+          import re
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page(accept_downloads=True)
+              page.goto("https://tidesandcurrents.noaa.gov/stationhome.html?id=8761305", wait_until="domcontentloaded", timeout=90000)
+              page.wait_for_function("""() => window.Highcharts && Highcharts.charts.some(c => c && /water level/i.test([c.title?.textStr, ...c.series.map(s=>s.name), ...c.yAxis.map(a=>a.axisTitle?.textStr)].join(' ')))""", timeout=90000)
+              page.evaluate("""() => { const c = Highcharts.charts.find(c => c && /water level/i.test([c.title?.textStr, ...c.series.map(s=>s.name), ...c.yAxis.map(a=>a.axisTitle?.textStr)].join(' '))); if (!c) throw Error('Water level chart missing'); c.renderTo.setAttribute('data-noaa-water-level','true'); }""")
+              chart = page.locator('[data-noaa-water-level]')
+              chart.locator('.highcharts-contextbutton').click()
+              with page.expect_download(timeout=60000) as event:
+                  chart.get_by_text(re.compile(r'(download|save).*jpe?g', re.I)).click()
+              event.value.save_as('noaa-download.jpg')
+              browser.close()
+          with Image.open('noaa-download.jpg') as im:
+              if im.format != 'JPEG':
+                  raise ValueError('NOAA did not return JPEG')
+              im.verify()
+          Path('noaa-download.jpg').replace('waterlevel.jpg')
+          PY
+      - name: Publish JPEG
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add waterlevel.jpg
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh NOAA water level JPEG"
+            git push
+          fi
